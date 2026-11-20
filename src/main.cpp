@@ -1,36 +1,25 @@
-
 #include <Arduino.h>
 
-const int speakerPin = 3;     // Grove Speaker connected to D3
-const int ultrasonicPin = 4;  // Grove Ultrasonic Ranger connected to D4
+const uint8_t ultrasonicPin = 4;
+const unsigned long sampleIntervalMs = 80;
+unsigned long lastDistanceSampleAt = 0;
 
-long readUltrasonicCM(int pin);
+long readUltrasonicCM(uint8_t pin);
 
 void setup() {
   Serial.begin(9600);
-  pinMode(speakerPin, OUTPUT);
 }
 
 void loop() {
-  long distance = readUltrasonicCM(ultrasonicPin);
-
-  // Print distance to Serial Monitor
-  Serial.print("Distance: ");
-  Serial.print(distance);
-  Serial.println(" cm");
-
-  // Beep when an object is closer than 20 cm
-  if (distance > 0 && distance < 20) {
-    tone(speakerPin, 440, 150); // Play a 440Hz beep for 150ms
-    delay(250);
-  } else {
-    noTone(speakerPin);
-    delay(150);
+  if (millis() - lastDistanceSampleAt >= sampleIntervalMs) {
+    const long distance = readUltrasonicCM(ultrasonicPin);
+    Serial.print(F("D,"));
+    Serial.println(distance);
+    lastDistanceSampleAt = millis();
   }
 }
 
-// Helper function for Grove 1-pin Ultrasonic Ranger
-long readUltrasonicCM(int pin) {
+long readUltrasonicCM(uint8_t pin) {
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
   delayMicroseconds(2);
@@ -39,6 +28,6 @@ long readUltrasonicCM(int pin) {
   digitalWrite(pin, LOW);
 
   pinMode(pin, INPUT);
-  long duration = pulseIn(pin, HIGH, 30000); // 30ms timeout
-  return duration / 29 / 2;                  // Convert time to centimeters
+  const unsigned long duration = pulseIn(pin, HIGH, 30000);
+  return duration == 0 ? -1 : static_cast<long>(duration / 29 / 2);
 }

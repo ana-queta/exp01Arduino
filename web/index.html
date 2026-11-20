@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distance / Voice / Morse</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", sans-serif;
+      background: #08090b;
+      color: #e9edf0;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: minmax(280px, 1fr) minmax(250px, 360px);
+      align-items: center;
+      gap: 2rem;
+      padding: 2rem;
+    }
+
+    main { display: grid; place-items: center; }
+
+    canvas {
+      width: min(78vmin, 760px);
+      height: min(78vmin, 760px);
+      max-width: 100%;
+      background: #000;
+    }
+
+    aside { display: grid; gap: 1rem; }
+
+    h1 {
+      margin: 0;
+      font-size: 1.3rem;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    button {
+      padding: 0.8rem 1rem;
+      border: 1px solid #687178;
+      background: #171a1e;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+    }
+
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button:not(:disabled):hover { background: #272d33; }
+
+    select {
+      width: 100%;
+      padding: 0.7rem;
+      border: 1px solid #687178;
+      background: #171a1e;
+      color: inherit;
+      font: inherit;
+    }
+
+    .readout, .morse-panel {
+      border-top: 1px solid #333a40;
+      padding-top: 0.8rem;
+    }
+
+    .label {
+      display: block;
+      margin-bottom: 0.35rem;
+      color: #9da8af;
+      font-size: 0.75rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    #distance { font-size: 1.7rem; }
+    #status { min-height: 2.5rem; color: #b7c1c8; }
+    #transcript { min-height: 2.5rem; overflow-wrap: anywhere; }
+    #morse { min-height: 3rem; color: #fff; overflow-wrap: anywhere; letter-spacing: 0.12em; }
+    #signal { height: 2.5rem; }
+    .meter { height: 0.35rem; margin-top: 0.5rem; background: #252a2f; }
+    .meter-fill { height: 100%; width: 0; background: #dce8ee; transition: width 80ms linear; }
+
+    @media (max-width: 760px) {
+      body { grid-template-columns: 1fr; padding: 1rem; gap: 1rem; }
+      canvas { width: min(88vmin, 600px); height: min(88vmin, 600px); }
+      aside { width: min(100%, 600px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="face" width="720" height="720" aria-label="Distorted point-cloud face"></canvas>
+  </main>
+  <aside>
+    <h1>Distance / Voice / Morse</h1>
+    <button id="serialButton">Connect Arduino</button>
+    <button id="micButton">Start microphone</button>
+    <label class="label" for="speechLanguage">Portuguese recognition</label>
+    <select id="speechLanguage">
+      <option value="pt-PT" selected>Português (Portugal)</option>
+      <option value="pt-BR">Português (Brasil)</option>
+    </select>
+    <div id="status" role="status">Connect the Arduino, then enable the microphone.</div>
+    <div class="readout">
+      <span class="label">Distance</span>
+      <span id="distance">-- cm</span>
+      <span class="label">Proximity distortion</span>
+      <div class="meter" aria-hidden="true"><div id="proximityMeter" class="meter-fill"></div></div>
+      <span class="label">Microphone amplitude</span>
+      <div class="meter" aria-hidden="true"><div id="voiceMeter" class="meter-fill"></div></div>
+    </div>
+    <div class="readout">
+      <span class="label">Vocabulário ativo</span>
+      <div>olá · adeus · boa</div>
+    </div>
+    <div class="readout">
+      <span class="label">Palavras reconhecidas</span>
+      <div id="transcript"></div>
+    </div>
+    <div class="morse-panel">
+      <span class="label">Morse</span>
+      <div id="morse"></div>
+      <div id="signal" aria-hidden="true"></div>
+    </div>
+  </aside>
+
+  <script>
+    const canvas = document.getElementById("face");
+    const ctx = canvas.getContext("2d");
+    const statusText = document.getElementById("status");
+    const distanceText = document.getElementById("distance");
+    const transcriptText = document.getElementById("transcript");
+    const morseText = document.getElementById("morse");
+    const signal = document.getElementById("signal");
+    const serialButton = document.getElementById("serialButton");
+    const micButton = document.getElementById("micButton");
+    const speechLanguage = document.getElementById("speechLanguage");
+    const proximityMeter = document.getElementById("proximityMeter");
+    const voiceMeter = document.getElementById("voiceMeter");
+    const morseMap = {
+      A: ".-", B: "-...", C: "-.-.", D: "-..", E: ".", F: "..-.",
+      G: "--.", H: "....", I: "..", J: ".---", K: "-.-", L: ".-..",
+      M: "--", N: "-.", O: "---", P: ".--.", Q: "--.-", R: ".-.",
+      S: "...", T: "-", U: "..-", V: "...-", W: ".--", X: "-..-",
+      Y: "-.--", Z: "--..", 0: "-----", 1: ".----", 2: "..---",
+      3: "...--", 4: "....-", 5: ".....", 6: "-....", 7: "--...",
+      8: "---..", 9: "----."
+    };
+    const recognizedWordDatabase = new Map([
+      ["OLA", "olá"],
+      ["ADEUS", "adeus"],
+      ["BOA", "boa"]
+    ]);
+
+    let distanceCm = null;
+    let serialConnectedAt = 0;
+    let lastDistanceDataAt = 0;
+    let serialPort = null;
+    let serialReader = null;
+    let serialReadTask = null;
+    let microphoneStream = null;
+    let audioContext = null;
+    let analyser = null;
+    let recognition = null;
+    let recognitionActive = false;
+    let listening = false;
+    let recognizedText = "";
+    let interimText = "";
+    let lastVoiceAt = 0;
+    let voiceLevel = 0;
+    let previousVoice = false;
+    let utteranceTriggered = false;
+    let morseEvents = [];
+    let morseStartedAt = 0;
+    let morseDuration = 0;
+
+    function setStatus(message) {
+      statusText.textContent = message;
+    }
+
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, value));
+    }
+
+    function makeMorseEvents(text) {
+      const events = [];
+      const unit = 180;
+      let cursor = 0;
+      const words = text.toUpperCase().split(" ");
+      words.forEach((word, wordIndex) => {
+        for (const character of word) {
+          const code = morseMap[character];
+          if (!code) continue;
+          for (let i = 0; i < code.length; i++) {
+            const duration = code[i] === "." ? unit : 3 * unit;
+            events.push({ symbol: code[i], start: cursor, duration });
+            cursor += duration;
+            if (i < code.length - 1) cursor += unit;
+          }
+          cursor += 2 * unit;
+        }
+        if (wordIndex < words.length - 1) cursor += 4 * unit;
+      });
+      return { events, duration: cursor };
+    }
+
+    function flashMorse(text) {
+      const result = makeMorseEvents(text);
+      morseEvents = result.events;
+      morseDuration = result.duration;
+      morseStartedAt = performance.now();
+      morseText.textContent = text.toUpperCase()
+        .split("")
+        .map(character => character === " " ? " / " : morseMap[character] || "")
+        .join(" ");
+      signal.textContent = "";
+    }
+
+    function triggerMorse(text) {
+      const recognized = text.trim().replace(/\s+/g, " ").slice(0, 160);
+      const tokens = recognized.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .toUpperCase().match(/[A-Z0-9]+/g) || [];
+      const matchedWords = tokens
+        .filter(word => recognizedWordDatabase.has(word))
+        .map(word => recognizedWordDatabase.get(word));
+      if (matchedWords.length === 0) {
+        transcriptText.textContent = `Sem correspondências na lista: ${recognized}`;
+        morseEvents = [];
+        morseDuration = 0;
+        morseText.textContent = "";
+        signal.textContent = "";
+        return;
+      }
+
+      transcriptText.textContent = matchedWords.join(" ");
+      const morseInput = matchedWords.map(word =>
+        word.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase()
+      ).join(" ");
+      flashMorse(morseInput);
+    }
+
+    async function connectSerial() {
+      if (!("serial" in navigator)) {
+        setStatus("Web Serial is unavailable. Use Chrome or Edge on localhost.");
+        return;
+      }
+      try {
+        serialPort = await navigator.serial.requestPort();
+        await serialPort.open({ baudRate: 9600 });
+        serialConnectedAt = performance.now();
+        lastDistanceDataAt = 0;
+        distanceText.textContent = "Waiting...";
+        serialButton.textContent = "Disconnect Arduino";
+        setStatus("Arduino connected. Select a microphone to begin.");
+        serialReadTask = readSerial().catch(error => {
+          setStatus(`Serial connection lost: ${error.message}`);
+        });
+      } catch (error) {
+        serialPort = null;
+        setStatus(`Could not connect to Arduino: ${error.message}`);
+      }
+    }
+
+    async function disconnectSerial() {
+      if (!serialPort) return;
+      try {
+        if (serialReader) await serialReader.cancel();
+        if (serialReadTask) await serialReadTask;
+        await serialPort.close();
+      } catch (error) {
+        setStatus(`Could not close serial connection: ${error.message}`);
+      } finally {
+        serialPort = null;
+        serialConnectedAt = 0;
+        lastDistanceDataAt = 0;
+        serialButton.textContent = "Connect Arduino";
+      }
+    }
+
+    async function readSerial() {
+      const decoder = new TextDecoderStream();
+      const pipeClosed = serialPort.readable.pipeTo(decoder.writable);
+      const reader = decoder.readable.getReader();
+      serialReader = reader;
+      let buffer = "";
+      try {
+        while (true) {
+          const result = await reader.read();
+          if (result.done) break;
+          buffer += result.value;
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop();
+          for (const line of lines) {
+            const trimmedLine = line.trim();
+            const match = /^D,(-?\d+)$/.exec(trimmedLine) ||
+              /^Distance:\s*(-?\d+)\s*cm$/i.exec(trimmedLine);
+            if (!match) continue;
+            const value = Number(match[1]);
+            lastDistanceDataAt = performance.now();
+            distanceCm = value > 0 ? value : null;
+            distanceText.textContent = distanceCm === null ? "No echo" : `${distanceCm} cm`;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+        serialReader = null;
+        await pipeClosed.catch(() => {});
+      }
+    }
+
+    function configureRecognition() {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRecognition) {
+        throw new Error("Speech recognition is unavailable in this browser.");
+      }
+      recognition = new SpeechRecognition();
+      recognition.lang = speechLanguage.value;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.onresult = event => {
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (result.isFinal) {
+            recognizedText += `${result[0].transcript} `;
+            interimText = "";
+          }
+          else interimText = result[0].transcript;
+        }
+      };
+      recognition.onerror = event => {
+        if (event.error !== "no-speech" && event.error !== "aborted") {
+          setStatus(`Speech recognition error: ${event.error}`);
+        }
+      };
+      recognition.onend = () => {
+        recognitionActive = false;
+        if (listening) {
+          window.setTimeout(() => {
+            if (listening) {
+              recognition.start();
+              recognitionActive = true;
+            }
+          }, 250);
+        }
+      };
+    }
+
+    async function startMicrophone() {
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Microphone access requires HTTPS or localhost.");
+        }
+        configureRecognition();
+        microphoneStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioContext = new AudioContext();
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize = 512;
+        audioContext.createMediaStreamSource(microphoneStream).connect(analyser);
+        listening = true;
+        recognition.start();
+        recognitionActive = true;
+        micButton.textContent = "Stop microphone";
+        setStatus("Listening. Speak to ripple the face; pause to reveal Morse.");
+      } catch (error) {
+        setStatus(`Could not start microphone: ${error.message}`);
+        stopMicrophone();
+      }
+    }
+
+    function stopMicrophone() {
+      if (recognition && recognitionActive) recognition.stop();
+      listening = false;
+      recognitionActive = false;
+      if (microphoneStream) microphoneStream.getTracks().forEach(track => track.stop());
+      if (audioContext) audioContext.close();
+      recognition = null;
+      microphoneStream = null;
+      audioContext = null;
+      analyser = null;
+      micButton.textContent = "Start microphone";
+    }
+
+    function updateMicrophone(now) {
+      if (!analyser) {
+        voiceLevel *= 0.9;
+        return;
+      }
+      const samples = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(samples);
+      let total = 0;
+      for (const sample of samples) {
+        const normalized = (sample - 128) / 128;
+        total += normalized * normalized;
+      }
+      voiceLevel = Math.sqrt(total / samples.length);
+      const speaking = voiceLevel > 0.025;
+      if (speaking) {
+        lastVoiceAt = now;
+        if (!previousVoice) utteranceTriggered = false;
+      }
+      previousVoice = speaking;
+
+      if (!speaking && !utteranceTriggered && recognizedText.trim() &&
+          now - lastVoiceAt > 1100) {
+        triggerMorse(`${recognizedText} ${interimText}`);
+        recognizedText = "";
+        interimText = "";
+        utteranceTriggered = true;
+      }
+    }
+
+    function facePointBrightness(x, y) {
+      const eyeLeft = Math.exp(-(((x + 0.28) ** 2) / 0.012 + ((y + 0.20) ** 2) / 0.006));
+      const eyeRight = Math.exp(-(((x - 0.28) ** 2) / 0.012 + ((y + 0.20) ** 2) / 0.006));
+      const nose = Math.exp(-((x ** 2) / 0.008 + ((y - 0.03) ** 2) / 0.20));
+      const mouth = Math.exp(-(((x) ** 2) / 0.06 + ((y - 0.43) ** 2) / 0.006));
+      return clamp(0.52 + nose * 0.25 - (eyeLeft + eyeRight) * 0.25 - mouth * 0.35, 0.08, 0.95);
+    }
+
+    function drawMorse(now) {
+      const elapsed = now - morseStartedAt;
+      const event = morseEvents.find(item => elapsed >= item.start && elapsed < item.start + item.duration);
+      if (!event || elapsed > morseDuration + 4000) {
+        signal.textContent = "";
+        return;
+      }
+      signal.textContent = event.symbol === "." ? "●" : "━";
+      signal.style.fontSize = event.symbol === "." ? "1.5rem" : "1.2rem";
+    }
+
+    function draw(now) {
+      updateMicrophone(now);
+      if (serialPort && !lastDistanceDataAt && now - serialConnectedAt > 1500) {
+        distanceText.textContent = "No serial data";
+      } else if (serialPort && lastDistanceDataAt && now - lastDistanceDataAt > 1500) {
+        distanceText.textContent = "Stream stopped";
+      }
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      const proximity = distanceCm === null ? 0 :
+        clamp((40 - distanceCm) / 35, 0, 1);
+      proximityMeter.style.width = `${proximity * 100}%`;
+      voiceMeter.style.width = `${clamp(voiceLevel * 800, 0, 100)}%`;
+      const voiceFade = lastVoiceAt ? clamp(1 - (now - lastVoiceAt) / 1500, 0, 1) : 0;
+      const waveAge = lastVoiceAt ? (now - lastVoiceAt) / 1000 : 0;
+      const scale = 310;
+      const centerX = canvas.width / 2;
+      const centerY = canvas.height / 2 - 15;
+      const amplitude = clamp(voiceLevel * 8, 0, 1);
+      const horizontalStretch = 1 + proximity * 0.38;
+
+      if (voiceFade > 0.005) {
+        for (let y = -0.82; y <= 0.82; y += 0.035) {
+          for (let x = -0.61; x <= 0.61; x += 0.035) {
+            const oval = (x / 0.61) ** 2 + (y / 0.82) ** 2;
+            if (oval > 1 || Math.random() < proximity * 0.28) continue;
+            const radius = Math.sqrt(x * x + y * y);
+            const wave = Math.sin(radius * 42 - waveAge * 15) *
+              Math.exp(-Math.abs(radius - (waveAge % 2.2) * 0.42) * 8) * amplitude;
+            const glitch = (Math.random() - 0.5) * proximity * 0.09;
+            const offsetX = (x * (horizontalStretch - 1) + wave * 0.07 + glitch) * scale;
+            const offsetY = wave * 0.035 * scale;
+            const brightness = facePointBrightness(x, y);
+            const alpha = voiceFade * brightness * (0.65 + amplitude * 0.35);
+            const dotSize = 1.2 + brightness * 1.6;
+            ctx.fillStyle = `rgba(230,240,245,${alpha})`;
+            ctx.fillRect(
+              centerX + (x + offsetX) * scale,
+              centerY + (y + offsetY) * scale,
+              dotSize,
+              dotSize
+            );
+          }
+        }
+
+        if (proximity > 0.12 && Math.random() < proximity * 0.7) {
+          const glitchY = centerY + (Math.random() - 0.5) * scale;
+          const glitchWidth = 30 + Math.random() * proximity * 280;
+          ctx.fillStyle = `rgba(210,230,240,${voiceFade * proximity * 0.3})`;
+          ctx.fillRect(centerX - glitchWidth / 2, glitchY, glitchWidth, 2 + proximity * 5);
+        }
+      }
+
+      drawMorse(now);
+      requestAnimationFrame(draw);
+    }
+
+    serialButton.addEventListener("click", () => {
+      if (serialPort) disconnectSerial();
+      else connectSerial();
+    });
+
+    micButton.addEventListener("click", () => {
+      if (listening) stopMicrophone();
+      else startMicrophone();
+    });
+
+    requestAnimationFrame(draw);
+  </script>
+</body>
+</html>
