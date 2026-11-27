@@ -64,6 +64,22 @@
       font: inherit;
     }
 
+    input {
+      min-width: 0;
+      padding: 0.7rem;
+      border: 1px solid #687178;
+      background: #171a1e;
+      color: inherit;
+      font: inherit;
+    }
+
+    .vocabulary-form { display: flex; gap: 0.5rem; }
+    .vocabulary-form input { flex: 1; }
+    .vocabulary-form button, .vocabulary-list button { padding: 0.55rem 0.7rem; }
+    .vocabulary-list { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; padding: 0; }
+    .vocabulary-list li { display: flex; align-items: center; gap: 0.4rem; }
+    #vocabularyStatus, #liveTranscript { min-height: 1.5rem; color: #b7c1c8; }
+
     .readout, .morse-panel {
       border-top: 1px solid #333a40;
       padding-top: 0.8rem;
@@ -106,7 +122,7 @@
       <option value="pt-PT" selected>Português (Portugal)</option>
       <option value="pt-BR">Português (Brasil)</option>
     </select>
-    <div id="status" role="status">Connect the Arduino, then enable the microphone.</div>
+    <div id="status" role="status">Start the microphone and allow access. Connect the Arduino for distance readings.</div>
     <div class="readout">
       <span class="label">Distance</span>
       <span id="distance">-- cm</span>
@@ -116,8 +132,17 @@
       <div class="meter" aria-hidden="true"><div id="voiceMeter" class="meter-fill"></div></div>
     </div>
     <div class="readout">
-      <span class="label">Vocabulário ativo</span>
-      <div>olá · adeus · boa</div>
+      <span class="label">Vocabulário ativo (guardado neste navegador)</span>
+      <ul id="vocabularyList" class="vocabulary-list"></ul>
+      <form id="vocabularyForm" class="vocabulary-form">
+        <input id="newVocabularyWord" type="text" maxlength="32" autocomplete="off" placeholder="Adicionar uma palavra">
+        <button type="submit">Adicionar</button>
+      </form>
+      <div id="vocabularyStatus" role="status"></div>
+    </div>
+    <div class="readout">
+      <span class="label">Transcrição em direto</span>
+      <div id="liveTranscript"></div>
     </div>
     <div class="readout">
       <span class="label">Palavras reconhecidas</span>
@@ -136,6 +161,11 @@
     const statusText = document.getElementById("status");
     const distanceText = document.getElementById("distance");
     const transcriptText = document.getElementById("transcript");
+    const liveTranscript = document.getElementById("liveTranscript");
+    const vocabularyList = document.getElementById("vocabularyList");
+    const vocabularyForm = document.getElementById("vocabularyForm");
+    const newVocabularyWord = document.getElementById("newVocabularyWord");
+    const vocabularyStatus = document.getElementById("vocabularyStatus");
     const morseText = document.getElementById("morse");
     const signal = document.getElementById("signal");
     const serialButton = document.getElementById("serialButton");
@@ -152,12 +182,10 @@
       3: "...--", 4: "....-", 5: ".....", 6: "-....", 7: "--...",
       8: "---..", 9: "----."
     };
-    const recognizedWordDatabase = new Map([
-      ["OLA", "olá"],
-      ["ADEUS", "adeus"],
-      ["BOA", "boa"]
-    ]);
+    const vocabularyStorageKey = "exp01Arduino.activeVocabulary.v1";
+    const defaultVocabulary = ["olá", "adeus", "boa"];
 
+    let recognizedWordDatabase = new Map();
     let distanceCm = null;
     let serialConnectedAt = 0;
     let lastDistanceDataAt = 0;
@@ -169,6 +197,7 @@
     let analyser = null;
     let recognition = null;
     let recognitionActive = false;
+    let recognitionFailed = false;
     let listening = false;
     let recognizedText = "";
     let interimText = "";
@@ -182,6 +211,88 @@
 
     function setStatus(message) {
       statusText.textContent = message;
+    }
+
+    function normalizeVocabularyWord(word) {
+      return word.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
+    }
+
+    function isValidVocabularyWord(word) {
+      return typeof word === "string" &&
+        /^[A-Z0-9]{1,32}$/.test(normalizeVocabularyWord(word.trim()));
+    }
+
+    function setVocabularyStatus(message) {
+      vocabularyStatus.textContent = message;
+    }
+
+    function loadVocabulary() {
+      try {
+        let savedWords = localStorage.getItem(vocabularyStorageKey);
+        if (savedWords === null) {
+          savedWords = JSON.stringify(defaultVocabulary);
+          localStorage.setItem(vocabularyStorageKey, savedWords);
+        }
+
+        const words = JSON.parse(savedWords);
+        if (!Array.isArray(words) || words.some(word => !isValidVocabularyWord(word))) {
+          throw new Error("Saved vocabulary must be a list of single words.");
+        }
+
+        return new Map(words.map(word => [normalizeVocabularyWord(word.trim()), word.trim()]));
+      } catch (error) {
+        setVocabularyStatus(`Could not load saved words: ${error.message}. Using defaults for this session.`);
+        return new Map(defaultVocabulary.map(word => [normalizeVocabularyWord(word), word]));
+      }
+    }
+
+    function saveVocabulary() {
+      try {
+        localStorage.setItem(vocabularyStorageKey, JSON.stringify([...recognizedWordDatabase.values()]));
+        setVocabularyStatus("Saved in this browser.");
+      } catch (error) {
+        setVocabularyStatus(`Could not save vocabulary: ${error.message}. Changes will not persist.`);
+      }
+    }
+
+    function renderVocabulary() {
+      vocabularyList.replaceChildren();
+      for (const [key, word] of recognizedWordDatabase) {
+        const item = document.createElement("li");
+        const label = document.createElement("span");
+        label.textContent = word;
+        const removeButton = document.createElement("button");
+        removeButton.type = "button";
+        removeButton.textContent = "Remover";
+        removeButton.setAttribute("aria-label", `Remove ${word}`);
+        removeButton.addEventListener("click", () => {
+          recognizedWordDatabase.delete(key);
+          saveVocabulary();
+          renderVocabulary();
+        });
+        item.append(label, removeButton);
+        vocabularyList.append(item);
+      }
+    }
+
+    function addVocabularyWord(event) {
+      event.preventDefault();
+      const word = newVocabularyWord.value.trim();
+      if (!isValidVocabularyWord(word)) {
+        setVocabularyStatus("Enter one word using letters or numbers.");
+        return;
+      }
+
+      const key = normalizeVocabularyWord(word);
+      if (recognizedWordDatabase.has(key)) {
+        setVocabularyStatus("That word is already active.");
+        return;
+      }
+
+      recognizedWordDatabase.set(key, word);
+      saveVocabulary();
+      renderVocabulary();
+      newVocabularyWord.value = "";
     }
 
     function clamp(value, min, max) {
@@ -231,6 +342,7 @@
         .map(word => recognizedWordDatabase.get(word));
       if (matchedWords.length === 0) {
         transcriptText.textContent = `Sem correspondências na lista: ${recognized}`;
+        setVocabularyStatus("No active vocabulary word matched that transcription.");
         morseEvents = [];
         morseDuration = 0;
         morseText.textContent = "";
@@ -239,6 +351,7 @@
       }
 
       transcriptText.textContent = matchedWords.join(" ");
+      setVocabularyStatus(`Matched ${matchedWords.length} active word(s).`);
       const morseInput = matchedWords.map(word =>
         word.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase()
       ).join(" ");
@@ -332,19 +445,31 @@
           }
           else interimText = result[0].transcript;
         }
+        liveTranscript.textContent = `${recognizedText}${interimText}`.trim();
       };
       recognition.onerror = event => {
-        if (event.error !== "no-speech" && event.error !== "aborted") {
+        if (event.error === "no-speech" || event.error === "aborted") return;
+        recognitionFailed = true;
+        if (event.error === "network") {
+          setStatus("Speech service network error. Mic visuals can work, but transcription needs the browser's online service. Check the connection, then restart the mic.");
+        } else if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setStatus("Speech recognition is blocked. Allow microphone and speech permissions in the browser.");
+        } else {
           setStatus(`Speech recognition error: ${event.error}`);
         }
       };
       recognition.onend = () => {
         recognitionActive = false;
-        if (listening) {
+        if (listening && !recognitionFailed) {
           window.setTimeout(() => {
-            if (listening) {
-              recognition.start();
-              recognitionActive = true;
+            if (listening && !recognitionFailed) {
+              try {
+                recognition.start();
+                recognitionActive = true;
+              } catch (error) {
+                recognitionFailed = true;
+                setStatus(`Could not restart speech recognition: ${error.message}`);
+              }
             }
           }, 250);
         }
@@ -363,10 +488,11 @@
         analyser.fftSize = 512;
         audioContext.createMediaStreamSource(microphoneStream).connect(analyser);
         listening = true;
+        recognitionFailed = false;
         recognition.start();
         recognitionActive = true;
         micButton.textContent = "Stop microphone";
-        setStatus("Listening. Speak to ripple the face; pause to reveal Morse.");
+        setStatus("Microphone active. Say an active vocabulary word and pause; transcription needs internet.");
       } catch (error) {
         setStatus(`Could not start microphone: ${error.message}`);
         stopMicrophone();
@@ -377,6 +503,7 @@
       if (recognition && recognitionActive) recognition.stop();
       listening = false;
       recognitionActive = false;
+      recognitionFailed = false;
       if (microphoneStream) microphoneStream.getTracks().forEach(track => track.stop());
       if (audioContext) audioContext.close();
       recognition = null;
@@ -411,6 +538,7 @@
         triggerMorse(`${recognizedText} ${interimText}`);
         recognizedText = "";
         interimText = "";
+        liveTranscript.textContent = "";
         utteranceTriggered = true;
       }
     }
@@ -502,6 +630,9 @@
       else startMicrophone();
     });
 
+    vocabularyForm.addEventListener("submit", addVocabularyWord);
+    recognizedWordDatabase = loadVocabulary();
+    renderVocabulary();
     requestAnimationFrame(draw);
   </script>
 </body>

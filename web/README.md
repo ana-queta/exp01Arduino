@@ -16,16 +16,20 @@ The Grove Speaker is not used; the sketch produces no sound.
 ## Run
 
 1. Upload the Arduino sketch with `pio run -e uno -t upload`.
-2. Start a local web server from the project root, for example
-   `python -m http.server 8000`.
-3. Open `http://localhost:8000/web/` in Chrome or Edge.
+2. Start Live Server from the project root, or run
+   `python -m http.server 5500`.
+3. Open `http://localhost:5500/` in Chrome or Edge. The root page forwards to
+   the app in `web/`.
 4. Choose **Connect Arduino** and the Arduino's serial port.
 5. Choose **Start microphone** and allow microphone access.
-6. Select Portuguese (Portugal or Brazil), then speak. The word list accepts
-   **olá**, **adeus**, and **boa** (case- and accent-insensitive). Matching
-   words appear and are translated visually to Morse; other recognized words
-   are reported as not in the list. Voice amplitude drives ripples and proximity
-   increases face distortion.
+6. Select Portuguese (Portugal or Brazil), choose **Start microphone**, and
+   allow access. Say one of the active words and pause briefly. Words are
+   matched case- and accent-insensitively and shown in Morse.
+
+The active vocabulary starts with **olá**, **adeus**, and **boa**. Add or remove
+words in the page; the list is saved in this browser's local storage for this
+site origin. `localhost` and `127.0.0.1` count as different origins, so use the
+same address each time.
 
 The latest Arduino sketch must be uploaded to disable any previously installed
 speaker behavior. If the page says **No serial data**, check that the board is
@@ -41,4 +45,5 @@ converted to their base letters for Morse (for example, `ã` to `A` and `ç` to
 
 The word list filters text returned by the browser's speech recognizer. It does
 not perform speech recognition offline; the browser recognition service still
-requires network access.
+requires network access. If the page reports a speech-service network error,
+the microphone meter may still work, but transcription will not.
